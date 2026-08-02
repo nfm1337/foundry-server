@@ -1,0 +1,564 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+IFS=$'\n\t'
+
+SELF_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "$SELF_DIR/lib/common.sh" ]]; then
+    PROJECT_ROOT="$SELF_DIR"
+    # shellcheck source=lib/common.sh
+    source "$SELF_DIR/lib/common.sh"
+elif [[ -f /usr/local/lib/foundry-server/lib/common.sh ]]; then
+    PROJECT_ROOT="/usr/local/lib/foundry-server"
+    # shellcheck source=/usr/local/lib/foundry-server/lib/common.sh
+    source /usr/local/lib/foundry-server/lib/common.sh
+else
+    echo "common.sh not found" >&2
+    exit 1
+fi
+
+TEMPLATES_DIR="$PROJECT_ROOT/templates"
+
+usage() {
+    cat <<'EOF'
+Usage:
+  foundryctl version install --name NAME --image-tag TAG
+  foundryctl version update NAME
+  foundryctl version remove NAME
+  foundryctl version list
+
+  foundryctl instance create --name NAME --version VERSION --domain DOMAIN \
+      --secrets FILE [--port PORT]
+  foundryctl instance remove NAME [--purge-data]
+  foundryctl instance set-version NAME VERSION
+  foundryctl instance secrets set NAME FILE
+  foundryctl instance list
+
+  foundryctl s3 configure --instance NAME --config FILE
+  foundryctl s3 disable NAME
+
+  foundryctl sftp key set FILE
+  foundryctl start NAME | stop NAME | restart NAME | status [NAME]
+  foundryctl backup NAME [--output DIR] [--keep COUNT]
+  foundryctl restore NAME ARCHIVE
+
+Version names are local labels, while image tags are tags from
+ghcr.io/felddy/foundryvtt (for example: 13, 13.346, or 14.365.0).
+EOF
+}
+
+render_template() {
+    local input="$1"
+    shift
+    local content key value
+    content="$(<"$input")"
+    while (($#)); do
+        key="$1"
+        value="$2"
+        content="${content//"$key"/"$value"}"
+        shift 2
+    done
+    printf '%s\n' "$content"
+}
+
+load_instance() {
+    local name="$1"
+    unset FOUNDRY_INSTANCE FOUNDRY_VERSION FOUNDRY_DOMAIN FOUNDRY_PORT FOUNDRY_S3_ENABLED
+    load_env_file "$(instance_env "$name")"
+}
+
+load_version() {
+    local name="$1"
+    unset FOUNDRY_IMAGE_TAG
+    load_env_file "$(version_env "$name")"
+}
+
+validate_secrets_file() {
+    local file="$1"
+    [[ -f "$file" ]] || die "Secrets file not found: $file"
+    jq -e 'type == "object"' "$file" >/dev/null || die "Secrets file must be a JSON object."
+}
+
+render_instance_files() {
+    local name="$1"
+    local version domain port s3_enabled image_tag data_gid s3_env
+
+    load_instance "$name"
+    version="$FOUNDRY_VERSION"
+    domain="$FOUNDRY_DOMAIN"
+    port="$FOUNDRY_PORT"
+    s3_enabled="$FOUNDRY_S3_ENABLED"
+    load_version "$version"
+    image_tag="$FOUNDRY_IMAGE_TAG"
+    data_gid="$(foundry_data_gid)"
+    [[ -n "$data_gid" ]] || die "The foundry-data group is missing; run bootstrap.sh first."
+
+    s3_env=""
+    if [[ "$s3_enabled" == "true" ]]; then
+        s3_env='      FOUNDRY_AWS_CONFIG: "/data/Config/aws.json"'
+    fi
+
+    render_template "$TEMPLATES_DIR/compose.yml" \
+        "__INSTANCE__" "$name" \
+        "__IMAGE_TAG__" "$image_tag" \
+        "__FOUNDRY_DATA_GID__" "$data_gid" \
+        "__PORT__" "$port" \
+        "__DOMAIN__" "$domain" \
+        "__SECRET_FILE__" "$(instance_secret_file "$name")" \
+        "__S3_ENV__" "$s3_env" \
+        | atomic_write "$(instance_compose_file "$name")" 0640
+
+    render_template "$TEMPLATES_DIR/instance.caddy" \
+        "__INSTANCE__" "$name" \
+        "__DOMAIN__" "$domain" \
+        "__PORT__" "$port" \
+        | atomic_write "$CADDY_SNIPPETS_DIR/$name.caddy" 0644
+}
+
+validate_instance_files() {
+    local name="$1"
+    compose_for_instance "$name" config --quiet
+    caddy validate --config /etc/caddy/Caddyfile
+}
+
+version_install() {
+    local name="" image_tag=""
+    while (($#)); do
+        case "$1" in
+            --name) name="${2:-}"; shift 2 ;;
+            --image-tag) image_tag="${2:-}"; shift 2 ;;
+            *) die "Unknown argument: $1" ;;
+        esac
+    done
+
+    validate_version_name "$name"
+    validate_image_tag "$image_tag"
+    [[ ! -e "$(version_env "$name")" ]] || die "Version already exists: $name"
+
+    log "Pulling ${FOUNDRY_IMAGE_REPOSITORY}:${image_tag}..."
+    docker pull "${FOUNDRY_IMAGE_REPOSITORY}:${image_tag}"
+    render_template "$TEMPLATES_DIR/version.env" \
+        "__VERSION__" "$name" \
+        "__IMAGE_TAG__" "$image_tag" \
+        | atomic_write "$(version_env "$name")" 0644
+    log "Installed version label $name (${image_tag})."
+}
+
+version_update() {
+    local name="${1:-}"
+    validate_version_name "$name"
+    [[ -f "$(version_env "$name")" ]] || die "Unknown version: $name"
+    load_version "$name"
+    log "Pulling ${FOUNDRY_IMAGE_REPOSITORY}:${FOUNDRY_IMAGE_TAG}..."
+    docker pull "${FOUNDRY_IMAGE_REPOSITORY}:${FOUNDRY_IMAGE_TAG}"
+    log "Image pulled. Restart instances using this version when ready."
+}
+
+version_remove() {
+    local name="${1:-}"
+    validate_version_name "$name"
+    [[ -f "$(version_env "$name")" ]] || die "Unknown version: $name"
+    if grep -RqsF "FOUNDRY_VERSION=\"$name\"" "$FOUNDRY_INSTANCES_ETC"; then
+        die "Version is still used by an instance."
+    fi
+    rm -f "$(version_env "$name")"
+    log "Removed version label $name. The Docker image was kept."
+}
+
+version_list() {
+    printf '%-24s %s\n' "VERSION" "IMAGE TAG"
+    shopt -s nullglob
+    local file
+    for file in "$FOUNDRY_VERSIONS_ETC"/*.env; do
+        unset FOUNDRY_VERSION FOUNDRY_IMAGE_TAG
+        load_env_file "$file"
+        printf '%-24s %s\n' "$FOUNDRY_VERSION" "$FOUNDRY_IMAGE_TAG"
+    done
+    shopt -u nullglob
+}
+
+instance_create() {
+    local name="" version="" domain="" secrets="" port=""
+    while (($#)); do
+        case "$1" in
+            --name) name="${2:-}"; shift 2 ;;
+            --version) version="${2:-}"; shift 2 ;;
+            --domain) domain="${2:-}"; shift 2 ;;
+            --secrets) secrets="${2:-}"; shift 2 ;;
+            --port) port="${2:-}"; shift 2 ;;
+            *) die "Unknown argument: $1" ;;
+        esac
+    done
+
+    validate_name "$name"
+    validate_version_name "$version"
+    domain="${domain,,}"
+    validate_domain "$domain"
+    validate_secrets_file "$secrets"
+    [[ -f "$(version_env "$version")" ]] || die "Unknown version: $version"
+    [[ ! -e "$(instance_env "$name")" ]] || die "Instance already exists: $name"
+    [[ ! -e "$(instance_root_dir "$name")" ]] || die "Instance data directory already exists: $name"
+    [[ -n "$(foundry_data_gid)" ]] || die "The foundry-data group is missing; run bootstrap.sh first."
+
+    if [[ -z "$port" ]]; then
+        port="$(next_available_port)"
+    else
+        validate_port "$port"
+        ! port_is_used "$port" || die "Port is already listening: $port"
+        ! port_is_assigned "$port" || die "Port is already assigned to another instance: $port"
+    fi
+    ! domain_is_used "$domain" || die "Domain is already assigned to another instance: $domain"
+
+    local data_gid
+    data_gid="$(foundry_data_gid)"
+    install -d -o root -g root -m 0755 "$(instance_root_dir "$name")"
+    install -d -o 1000 -g "$data_gid" -m 2770 "$(instance_data_dir "$name")"
+    install -o root -g root -m 0600 "$secrets" "$(instance_secret_file "$name")"
+
+    render_template "$TEMPLATES_DIR/instance.env" \
+        "__INSTANCE__" "$name" \
+        "__VERSION__" "$version" \
+        "__DOMAIN__" "$domain" \
+        "__PORT__" "$port" \
+        | atomic_write "$(instance_env "$name")" 0644
+
+    render_instance_files "$name"
+    if ! validate_instance_files "$name"; then
+        rm -f "$(instance_env "$name")" "$(instance_compose_file "$name")" \
+            "$CADDY_SNIPPETS_DIR/$name.caddy" "$(instance_secret_file "$name")"
+        rmdir "$(instance_data_dir "$name")" "$(instance_root_dir "$name")" 2>/dev/null || true
+        die "Generated configuration did not validate; no instance was created."
+    fi
+
+    systemctl daemon-reload
+    systemctl reload caddy
+    systemctl enable --now "$(instance_service "$name")"
+    log "Created $name at https://$domain (local port $port)."
+}
+
+instance_remove() {
+    local name="${1:-}"
+    shift || true
+    local purge_data=false
+    while (($#)); do
+        case "$1" in
+            --purge-data) purge_data=true; shift ;;
+            *) die "Unknown argument: $1" ;;
+        esac
+    done
+
+    validate_name "$name"
+    [[ -f "$(instance_env "$name")" ]] || die "Unknown instance: $name"
+    systemctl disable --now "$(instance_service "$name")" 2>/dev/null || true
+    rm -f "$(instance_env "$name")" "$(instance_compose_file "$name")" \
+        "$CADDY_SNIPPETS_DIR/$name.caddy" "$(instance_secret_file "$name")"
+    caddy validate --config /etc/caddy/Caddyfile
+    systemctl reload caddy
+
+    if $purge_data; then
+        rm -rf "$(instance_root_dir "$name")"
+        log "Removed $name and its data."
+    else
+        warn "Instance data was preserved at $(instance_data_dir "$name")."
+        log "Removed $name configuration and credentials."
+    fi
+}
+
+instance_set_version() {
+    local name="${1:-}"
+    local version="${2:-}"
+    validate_name "$name"
+    validate_version_name "$version"
+    [[ -f "$(instance_env "$name")" ]] || die "Unknown instance: $name"
+    [[ -f "$(version_env "$version")" ]] || die "Unknown version: $version"
+
+    load_instance "$name"
+    local old_version="$FOUNDRY_VERSION"
+    [[ "$old_version" != "$version" ]] || die "$name already uses $version."
+    backup_instance "$name"
+    sed -i -E "s/^FOUNDRY_VERSION=.*/FOUNDRY_VERSION=\"$version\"/" "$(instance_env "$name")"
+    render_instance_files "$name"
+    validate_instance_files "$name"
+
+    if ! systemctl restart "$(instance_service "$name")"; then
+        warn "New version did not start; reverting to $old_version."
+        sed -i -E "s/^FOUNDRY_VERSION=.*/FOUNDRY_VERSION=\"$old_version\"/" "$(instance_env "$name")"
+        render_instance_files "$name"
+        systemctl restart "$(instance_service "$name")" || true
+        die "Version switch failed. Review journalctl -u $(instance_service "$name")."
+    fi
+    log "$name now uses $version."
+}
+
+instance_secrets_set() {
+    local name="${1:-}"
+    local file="${2:-}"
+    validate_name "$name"
+    [[ -f "$(instance_env "$name")" ]] || die "Unknown instance: $name"
+    validate_secrets_file "$file"
+    install -o root -g root -m 0600 "$file" "$(instance_secret_file "$name")"
+    log "Updated credentials for $name. They will be used on its next container creation."
+}
+
+instance_list() {
+    printf '%-20s %-16s %-34s %-8s %s\n' "INSTANCE" "VERSION" "DOMAIN" "PORT" "STATE"
+    shopt -s nullglob
+    local file state
+    for file in "$FOUNDRY_INSTANCES_ETC"/*.env; do
+        load_instance "$(basename "$file" .env)"
+        state="$(systemctl is-active "$(instance_service "$FOUNDRY_INSTANCE")" 2>/dev/null || true)"
+        printf '%-20s %-16s %-34s %-8s %s\n' \
+            "$FOUNDRY_INSTANCE" "$FOUNDRY_VERSION" "$FOUNDRY_DOMAIN" "$FOUNDRY_PORT" "$state"
+    done
+    shopt -u nullglob
+}
+
+set_s3_enabled() {
+    local name="$1"
+    local enabled="$2"
+    sed -i -E "s/^FOUNDRY_S3_ENABLED=.*/FOUNDRY_S3_ENABLED=\"$enabled\"/" "$(instance_env "$name")"
+}
+
+s3_configure() {
+    local name="" config=""
+    while (($#)); do
+        case "$1" in
+            --instance) name="${2:-}"; shift 2 ;;
+            --config) config="${2:-}"; shift 2 ;;
+            *) die "Unknown argument: $1" ;;
+        esac
+    done
+    validate_name "$name"
+    [[ -f "$(instance_env "$name")" ]] || die "Unknown instance: $name"
+    [[ -f "$config" ]] || die "S3 configuration not found: $config"
+    jq -e 'type == "object" and (.buckets | type == "array" and length > 0) and (.region | type == "string" and length > 0)' \
+        "$config" >/dev/null || die "S3 config needs a non-empty buckets array and region."
+
+    local data_dir options temp was_active=false data_gid
+    data_dir="$(instance_data_dir "$name")"
+    options="$data_dir/Config/options.json"
+    data_gid="$(foundry_data_gid)"
+    systemctl is-active --quiet "$(instance_service "$name")" && was_active=true
+    $was_active && systemctl stop "$(instance_service "$name")"
+
+    install -d -o 1000 -g "$data_gid" -m 2770 "$data_dir/Config"
+    install -o 1000 -g 1000 -m 0600 "$config" "$data_dir/Config/aws.json"
+    if [[ -f "$options" ]]; then
+        temp="$(mktemp "$data_dir/Config/.options.XXXXXX")"
+        jq --arg aws_file "Config/aws.json" '.aws = $aws_file' "$options" > "$temp"
+        chown 1000:"$data_gid" "$temp"
+        chmod 0660 "$temp"
+        mv -f "$temp" "$options"
+    fi
+
+    set_s3_enabled "$name" true
+    render_instance_files "$name"
+    validate_instance_files "$name"
+    $was_active && systemctl start "$(instance_service "$name")"
+    log "S3 is configured for $name. If this is the first start, options.json will be created with the S3 setting."
+}
+
+s3_disable() {
+    local name="${1:-}"
+    validate_name "$name"
+    [[ -f "$(instance_env "$name")" ]] || die "Unknown instance: $name"
+
+    local data_dir options was_active=false
+    data_dir="$(instance_data_dir "$name")"
+    options="$data_dir/Config/options.json"
+    systemctl is-active --quiet "$(instance_service "$name")" && was_active=true
+    $was_active && systemctl stop "$(instance_service "$name")"
+    if [[ -f "$options" ]]; then
+        local temp
+        temp="$(mktemp "$data_dir/Config/.options.XXXXXX")"
+        jq 'del(.aws)' "$options" > "$temp"
+        chown 1000:"$(foundry_data_gid)" "$temp"
+        chmod 0660 "$temp"
+        mv -f "$temp" "$options"
+    fi
+    rm -f "$data_dir/Config/aws.json"
+    set_s3_enabled "$name" false
+    render_instance_files "$name"
+    validate_instance_files "$name"
+    $was_active && systemctl start "$(instance_service "$name")"
+    log "S3 is disabled for $name."
+}
+
+sftp_key_set() {
+    local file="${1:-}"
+    [[ -f "$file" ]] || die "SSH public key not found: $file"
+    grep -Eq '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp)' "$file" ||
+        die "The supplied file does not look like an SSH public key."
+    install -o root -g root -m 0600 "$file" "$SSH_KEYS_DIR/foundry-admin"
+    log "Updated the foundry-admin SFTP key."
+}
+
+backup_instance() {
+    local name="${1:-}"
+    shift || true
+    local output="$FOUNDRY_BACKUP_ROOT"
+    local keep=10
+    while (($#)); do
+        case "$1" in
+            --output) output="${2:-}"; shift 2 ;;
+            --keep) keep="${2:-}"; shift 2 ;;
+            *) die "Unknown argument: $1" ;;
+        esac
+    done
+    validate_name "$name"
+    [[ -f "$(instance_env "$name")" ]] || die "Unknown instance: $name"
+    [[ "$keep" =~ ^[0-9]+$ ]] || die "--keep must be a non-negative integer."
+
+    local archive stamp was_active=false
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    install -d -o root -g foundry-data -m 0770 "$output"
+    archive="$output/$name-$stamp.tar.gz"
+    systemctl is-active --quiet "$(instance_service "$name")" && was_active=true
+    $was_active && systemctl stop "$(instance_service "$name")"
+
+    if ! tar --create --gzip --numeric-owner --exclude='./Config/aws.json' \
+        --file="$archive" --directory="$(instance_data_dir "$name")" .; then
+        rm -f "$archive"
+        if $was_active; then
+            systemctl start "$(instance_service "$name")" || true
+        fi
+        die "Backup failed."
+    fi
+    if ! sha256sum "$archive" > "$archive.sha256"; then
+        rm -f "$archive" "$archive.sha256"
+        if $was_active; then
+            systemctl start "$(instance_service "$name")" || true
+        fi
+        die "Could not calculate the backup checksum."
+    fi
+    chown root:foundry-data "$archive" "$archive.sha256"
+    chmod 0640 "$archive" "$archive.sha256"
+
+    if (( keep > 0 )); then
+        local item
+        while IFS= read -r item; do
+            [[ -n "$item" ]] || continue
+            rm -f -- "$item" "$item.sha256"
+        done < <(find "$output" -maxdepth 1 -type f -name "$name-*.tar.gz" \
+            -printf '%T@ %p\n' | sort -nr | tail -n "+$((keep + 1))" | cut -d' ' -f2-)
+    fi
+    $was_active && systemctl start "$(instance_service "$name")"
+    log "Backup created: $archive"
+}
+
+restore_instance() {
+    local name="${1:-}"
+    local archive="${2:-}"
+    validate_name "$name"
+    [[ -f "$(instance_env "$name")" ]] || die "Unknown instance: $name"
+    [[ -f "$archive" ]] || die "Backup not found: $archive"
+    if [[ -f "$archive.sha256" ]]; then
+        (cd "$(dirname "$archive")" && sha256sum --check "$(basename "$archive").sha256")
+    else
+        warn "Checksum file not found; continuing without it."
+    fi
+    tar -tzf "$archive" | grep -Eq '(^|/)\.\.(/|$)|^/' && die "Unsafe path detected in archive."
+
+    local data_dir rollback data_gid was_active=false s3_temp=""
+    data_dir="$(instance_data_dir "$name")"
+    rollback="${data_dir}.before-restore.$(date -u +%Y%m%dT%H%M%SZ)"
+    data_gid="$(foundry_data_gid)"
+    systemctl is-active --quiet "$(instance_service "$name")" && was_active=true
+    $was_active && systemctl stop "$(instance_service "$name")"
+    if [[ -f "$data_dir/Config/aws.json" ]]; then
+        s3_temp="$(mktemp)"
+        install -o root -g root -m 0600 "$data_dir/Config/aws.json" "$s3_temp"
+    fi
+    mv "$data_dir" "$rollback"
+    install -d -o 1000 -g "$data_gid" -m 2770 "$data_dir"
+    if ! tar --extract --gzip --file="$archive" --directory="$data_dir"; then
+        rm -rf "$data_dir"
+        mv "$rollback" "$data_dir"
+        $was_active && systemctl start "$(instance_service "$name")"
+        die "Restore failed; original data was restored."
+    fi
+    chown -R 1000:"$data_gid" "$data_dir"
+    find "$data_dir" -type d -exec chmod 2770 {} +
+    find "$data_dir" -type f -exec chmod 0660 {} +
+    if [[ -n "$s3_temp" ]]; then
+        install -d -o 1000 -g "$data_gid" -m 2770 "$data_dir/Config"
+        install -o 1000 -g 1000 -m 0600 "$s3_temp" "$data_dir/Config/aws.json"
+        rm -f "$s3_temp"
+    fi
+    $was_active && systemctl start "$(instance_service "$name")"
+    log "Restore complete. Previous data: $rollback"
+}
+
+service_action() {
+    local action="$1"
+    local name="${2:-}"
+    validate_name "$name"
+    [[ -f "$(instance_env "$name")" ]] || die "Unknown instance: $name"
+    systemctl "$action" "$(instance_service "$name")"
+}
+
+status_command() {
+    local name="${1:-}"
+    if [[ -n "$name" ]]; then
+        validate_name "$name"
+        [[ -f "$(instance_env "$name")" ]] || die "Unknown instance: $name"
+        systemctl --no-pager --full status "$(instance_service "$name")"
+    else
+        instance_list
+    fi
+}
+
+require_root
+require_command docker
+require_command jq
+require_command caddy
+require_command systemctl
+docker compose version >/dev/null
+
+command="${1:-}"
+shift || true
+case "$command" in
+    version)
+        sub="${1:-}"; shift || true
+        case "$sub" in
+            install) version_install "$@" ;;
+            update) version_update "$@" ;;
+            remove) version_remove "$@" ;;
+            list) version_list ;;
+            *) usage; exit 1 ;;
+        esac
+        ;;
+    instance)
+        sub="${1:-}"; shift || true
+        case "$sub" in
+            create) instance_create "$@" ;;
+            remove) instance_remove "$@" ;;
+            set-version) instance_set_version "$@" ;;
+            secrets)
+                [[ "${1:-}" == "set" ]] || { usage; exit 1; }
+                shift
+                instance_secrets_set "$@"
+                ;;
+            list) instance_list ;;
+            *) usage; exit 1 ;;
+        esac
+        ;;
+    s3)
+        sub="${1:-}"; shift || true
+        case "$sub" in
+            configure) s3_configure "$@" ;;
+            disable) s3_disable "$@" ;;
+            *) usage; exit 1 ;;
+        esac
+        ;;
+    sftp)
+        [[ "${1:-}" == "key" && "${2:-}" == "set" ]] || { usage; exit 1; }
+        shift 2
+        sftp_key_set "$@"
+        ;;
+    start|stop|restart) service_action "$command" "$@" ;;
+    status) status_command "$@" ;;
+    backup) backup_instance "$@" ;;
+    restore) restore_instance "$@" ;;
+    -h|--help|help|"") usage ;;
+    *) die "Unknown command: $command" ;;
+esac

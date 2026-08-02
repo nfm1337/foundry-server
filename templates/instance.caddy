@@ -1,0 +1,12 @@
+__DOMAIN__ {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:__PORT__
+
+    log {
+        output file /var/log/caddy/foundry-__INSTANCE__.log {
+            roll_size 20MiB
+            roll_keep 10
+            roll_keep_for 720h
+        }
+    }
+}

@@ -1,0 +1,1 @@
+# Keeps Caddy's glob import valid before the first Foundry instance is created.

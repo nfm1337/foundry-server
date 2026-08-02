@@ -1,0 +1,18 @@
+[Unit]
+Description=Foundry VTT Docker instance %i
+Documentation=https://github.com/felddy/foundryvtt-docker
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/srv/foundry/%i
+ExecStart=/usr/bin/docker compose --project-name foundry-%i --file /srv/foundry/%i/compose.yml up --detach --remove-orphans
+ExecStop=/usr/bin/docker compose --project-name foundry-%i --file /srv/foundry/%i/compose.yml down
+TimeoutStartSec=0
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

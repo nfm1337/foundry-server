@@ -1,0 +1,34 @@
+services:
+  foundry:
+    image: "ghcr.io/felddy/foundryvtt:__IMAGE_TAG__"
+    container_name: "foundry-__INSTANCE__"
+    hostname: "foundry-__INSTANCE__"
+    user: "1000:__FOUNDRY_DATA_GID__"
+    group_add:
+      - "__FOUNDRY_DATA_GID__"
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:__PORT__:30000/tcp"
+    volumes:
+      - type: bind
+        source: ./data
+        target: /data
+    environment:
+      CONTAINER_PRESERVE_CONFIG: "true"
+      CONTAINER_UMASK: "0007"
+      FOUNDRY_HOSTNAME: "__DOMAIN__"
+      FOUNDRY_PROXY_PORT: "443"
+      FOUNDRY_PROXY_SSL: "true"
+      FOUNDRY_TELEMETRY: "false"
+__S3_ENV__
+    secrets:
+      - source: config_json
+        target: config.json
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+secrets:
+  config_json:
+    file: "__SECRET_FILE__"
