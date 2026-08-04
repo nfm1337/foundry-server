@@ -21,6 +21,7 @@ services:
       FOUNDRY_PROXY_SSL: "true"
       FOUNDRY_TELEMETRY: "false"
 __S3_ENV__
+__RELEASE_URL_ENV__
     secrets:
       - source: config_json
         target: config.json

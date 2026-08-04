@@ -27,7 +27,7 @@ Usage:
   foundryctl version list
 
   foundryctl instance create --name NAME --version VERSION --domain DOMAIN \
-      --secrets FILE [--port PORT]
+      [--secrets FILE] [--release-url URL] [--port PORT]
   foundryctl instance remove NAME [--purge-data]
   foundryctl instance set-version NAME VERSION
   foundryctl instance secrets set NAME FILE
@@ -78,9 +78,17 @@ validate_secrets_file() {
     jq -e 'type == "object"' "$file" >/dev/null || die "Secrets file must be a JSON object."
 }
 
+validate_release_url() {
+    local value="${1:-}"
+    [[ "$value" == https://* ]] || die "--release-url must use HTTPS."
+    if [[ "$value" == *[[:space:]]* || "$value" == *\"* || "$value" == *\\* ]]; then
+        die "--release-url contains unsupported characters."
+    fi
+}
+
 render_instance_files() {
     local name="$1"
-    local version domain port s3_enabled image_tag data_gid s3_env
+    local version domain port s3_enabled image_tag data_gid s3_env release_url release_url_env
 
     load_instance "$name"
     version="$FOUNDRY_VERSION"
@@ -97,6 +105,13 @@ render_instance_files() {
         s3_env='      FOUNDRY_AWS_CONFIG: "/data/Config/aws.json"'
     fi
 
+    release_url_env=""
+    if [[ -f "$(instance_release_url_file "$name")" ]]; then
+        release_url="$(<"$(instance_release_url_file "$name")")"
+        validate_release_url "$release_url"
+        release_url_env="      FOUNDRY_RELEASE_URL: \"$release_url\""
+    fi
+
     render_template "$TEMPLATES_DIR/compose.yml" \
         "__INSTANCE__" "$name" \
         "__IMAGE_TAG__" "$image_tag" \
@@ -105,6 +120,7 @@ render_instance_files() {
         "__DOMAIN__" "$domain" \
         "__SECRET_FILE__" "$(instance_secret_file "$name")" \
         "__S3_ENV__" "$s3_env" \
+        "__RELEASE_URL_ENV__" "$release_url_env" \
         | atomic_write "$(instance_compose_file "$name")" 0640
 
     render_template "$TEMPLATES_DIR/instance.caddy" \
@@ -177,13 +193,14 @@ version_list() {
 }
 
 instance_create() {
-    local name="" version="" domain="" secrets="" port=""
+    local name="" version="" domain="" secrets="" release_url="" port=""
     while (($#)); do
         case "$1" in
             --name) name="${2:-}"; shift 2 ;;
             --version) version="${2:-}"; shift 2 ;;
             --domain) domain="${2:-}"; shift 2 ;;
             --secrets) secrets="${2:-}"; shift 2 ;;
+            --release-url) release_url="${2:-}"; shift 2 ;;
             --port) port="${2:-}"; shift 2 ;;
             *) die "Unknown argument: $1" ;;
         esac
@@ -193,7 +210,10 @@ instance_create() {
     validate_version_name "$version"
     domain="${domain,,}"
     validate_domain "$domain"
-    validate_secrets_file "$secrets"
+    [[ -n "$secrets" || -n "$release_url" ]] ||
+        die "Provide --secrets, --release-url, or both."
+    [[ -z "$secrets" ]] || validate_secrets_file "$secrets"
+    [[ -z "$release_url" ]] || validate_release_url "$release_url"
     [[ -f "$(version_env "$version")" ]] || die "Unknown version: $version"
     [[ ! -e "$(instance_env "$name")" ]] || die "Instance already exists: $name"
     [[ ! -e "$(instance_root_dir "$name")" ]] || die "Instance data directory already exists: $name"
@@ -212,7 +232,16 @@ instance_create() {
     data_gid="$(foundry_data_gid)"
     install -d -o root -g root -m 0755 "$(instance_root_dir "$name")"
     install -d -o 1000 -g "$data_gid" -m 2770 "$(instance_data_dir "$name")"
-    install -o root -g root -m 0600 "$secrets" "$(instance_secret_file "$name")"
+    if [[ -n "$secrets" ]]; then
+        install -o root -g root -m 0600 "$secrets" "$(instance_secret_file "$name")"
+    else
+        (umask 0077; printf '%s\n' '{}' > "$(instance_secret_file "$name")")
+        chown root:root "$(instance_secret_file "$name")"
+    fi
+    if [[ -n "$release_url" ]]; then
+        (umask 0077; printf '%s\n' "$release_url" > "$(instance_release_url_file "$name")")
+        chown root:root "$(instance_release_url_file "$name")"
+    fi
 
     render_template "$TEMPLATES_DIR/instance.env" \
         "__INSTANCE__" "$name" \
@@ -224,7 +253,8 @@ instance_create() {
     render_instance_files "$name"
     if ! validate_instance_files "$name"; then
         rm -f "$(instance_env "$name")" "$(instance_compose_file "$name")" \
-            "$CADDY_SNIPPETS_DIR/$name.caddy" "$(instance_secret_file "$name")"
+            "$CADDY_SNIPPETS_DIR/$name.caddy" "$(instance_secret_file "$name")" \
+            "$(instance_release_url_file "$name")"
         rmdir "$(instance_data_dir "$name")" "$(instance_root_dir "$name")" 2>/dev/null || true
         die "Generated configuration did not validate; no instance was created."
     fi
@@ -250,7 +280,8 @@ instance_remove() {
     [[ -f "$(instance_env "$name")" ]] || die "Unknown instance: $name"
     systemctl disable --now "$(instance_service "$name")" 2>/dev/null || true
     rm -f "$(instance_env "$name")" "$(instance_compose_file "$name")" \
-        "$CADDY_SNIPPETS_DIR/$name.caddy" "$(instance_secret_file "$name")"
+        "$CADDY_SNIPPETS_DIR/$name.caddy" "$(instance_secret_file "$name")" \
+        "$(instance_release_url_file "$name")"
     caddy validate --config /etc/caddy/Caddyfile
     systemctl reload caddy
 

@@ -80,6 +80,10 @@ instance_secret_file() {
     printf '%s/%s.json\n' "$FOUNDRY_SECRETS_ETC" "$1"
 }
 
+instance_release_url_file() {
+    printf '%s/%s.release-url\n' "$FOUNDRY_SECRETS_ETC" "$1"
+}
+
 instance_service() {
     printf 'foundry@%s.service\n' "$1"
 }

@@ -16,7 +16,7 @@ Foundry containers publish their application port only on `127.0.0.1`. Docker th
 
 - A fresh **Ubuntu 24.04** VPS with a sudo user.
 - A DNS `A`/`AAAA` record for every instance domain pointing to the VPS before the instance is created. Caddy needs it to obtain TLS certificates.
-- A Foundry VTT licence and a `secrets.json` file. Create it from your Foundry account credentials or a timed release URL; its supported fields are documented by the [upstream image](https://github.com/felddy/foundryvtt-docker#using-secrets).
+- A Foundry VTT licence plus either a `secrets.json` file with Foundry credentials or a temporary download URL from your Foundry profile. The supported `secrets.json` fields are documented by the [upstream image](https://github.com/felddy/foundryvtt-docker#using-secrets).
 - An SSH public key for the SFTP administrator. The normal SSH configuration and users are not changed.
 
 Example `secrets.json` (keep it private and do not commit it):
@@ -59,6 +59,18 @@ sudo foundryctl instance create \
   --domain friday.example.com \
   --secrets /root/secrets.json
 ```
+
+Alternatively, use a Foundry **Timed URL**. It is passed to the container as `FOUNDRY_RELEASE_URL`; `--secrets` remains optional and can be used only for an initial admin key or licence key.
+
+```bash
+sudo foundryctl instance create \
+  --name friday-game \
+  --version v13 \
+  --domain friday.example.com \
+  --release-url 'https://timed-url-from-foundry.example/...'
+```
+
+The URL is stored in the root-only instance configuration and is intentionally visible to Docker administrators. After the initial download, the upstream image falls back to its persistent `/data/container_cache` when the timed URL has expired.
 
 The URL is `https://friday.example.com`. Use a distinct `--domain` for every instance. To set a particular local port for troubleshooting, add `--port 31005`.
 
